@@ -1,0 +1,208 @@
+In JPA and Hibernate, when using Spring, you can perform queries that acquire database locks on the retrieved entities. 
+This is crucial for managing concurrency and preventing race conditions when multiple transactions might attempt to read and modify the same data.
+
+There are two main types of locking:
+
+Pessimistic Locking: Locks are acquired at the database level when data is read. 
+This prevents other transactions from accessing or modifying the locked data until the current transaction releases the locks.
+
+LockModeType.PESSIMISTIC_WRITE: Acquires a write lock. Other transactions are blocked from reading or writing the locked rows. Often translates to SELECT ... FOR UPDATE.
+LockModeType.PESSIMISTIC_READ: Acquires a read lock. Other transactions can also acquire read locks but are blocked from acquiring write locks.
+Optimistic Locking: No locks are acquired on read. 
+
+Instead, a version column is used. 
+When an entity is updated, the version number is checked. 
+If the version in the database doesn't match the version read at the start of the transaction, 
+it means another transaction modified the entity, and an OptimisticLockException is thrown.
+
+Here's how to implement queries with locks using Spring Data JPA and Hibernate:
+
+First, define a simple JPA entity:
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Version;
+import jakarta.persistence.Table;
+
+@Entity
+@Table(name = "items")
+public class Item {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.AUTO)
+    private Long id;
+    private String name;
+    private int quantity;
+
+    // @Version is required for Optimistic Locking
+    @Version
+    private Integer version;
+
+    // Getters and Setters
+    public Long getId() { return id; }
+    public void setId(Long id) { this.id = id; }
+    public String getName() { return name; }
+    public void setName(String name) { this.name = name; }
+    public int getQuantity() { return quantity; }
+    public void setQuantity(int quantity) { this.quantity = quantity; }
+    public Integer getVersion() { return version; }
+    public void setVersion(Integer version) { this.version = version; }
+
+    @Override
+    public String toString() {
+        return "Item{id=" + id + ", name='" + name + "', quantity=" + quantity + ", version=" + version + '}';
+    }
+}
+===================
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.stereotype.Repository;
+
+import jakarta.persistence.LockModeType;
+import java.util.Optional;
+
+@Repository
+public interface ItemRepository extends JpaRepository<Item, Long> {
+
+    // 1. Pessimistic Write Lock using @Lock annotation
+    // This will typically translate to SELECT ... FOR UPDATE at the DB level.
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT i FROM Item i WHERE i.id = :id")
+    Optional<Item> findByIdWithPessimisticWriteLock(@Param("id") Long id);
+
+    // 2. Pessimistic Read Lock using @Lock annotation
+    @Lock(LockModeType.PESSIMISTIC_READ)
+    @Query("SELECT i FROM Item i WHERE i.name = :name")
+    Optional<Item> findByNameWithPessimisticReadLock(@Param("name") String name);
+
+    // 3. Optimistic Lock (implicit)
+    // When an entity with a @Version field is fetched within a transaction
+    // and later updated, Hibernate automatically performs an optimistic lock check.
+    // No special annotation is needed on the find method itself for implicit optimistic locking.
+    Optional<Item> findById(Long id);
+
+    // 4. Explicit Optimistic Lock on Query
+    @Lock(LockModeType.OPTIMISTIC)
+    @Query("SELECT i FROM Item i WHERE i.id = :id")
+    Optional<Item> findByIdWithOptimisticLock(@Param("id") Long id);
+}
+
+=============
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+import jakarta.persistence.OptimisticLockException;
+import java.util.Optional;
+
+@Service
+public class ItemService {
+
+    private final ItemRepository itemRepository;
+
+    public ItemService(ItemRepository itemRepository) {
+        this.itemRepository = itemRepository;
+    }
+
+    /**
+     * Demonstrates Pessimistic Write Locking.
+     * Only one transaction can hold a write lock on Item with the given ID at a time.
+     */
+    @Transactional(isolation = Isolation.SERIALIZABLE) // Often used with pessimistic locking
+    public void updateItemWithPessimisticLock(Long id, int newQuantity) {
+        System.out.println(Thread.currentThread().getName() + " - Attempting pessimistic update for ID: " + id);
+        Optional<Item> optionalItem = itemRepository.findByIdWithPessimisticWriteLock(id);
+
+        if (optionalItem.isPresent()) {
+            Item item = optionalItem.get();
+            System.out.println(Thread.currentThread().getName() + " - Acquired lock and found: " + item);
+            if (item.getQuantity() != newQuantity) {
+                 item.setQuantity(newQuantity);
+                 // The changes are flushed and committed when the transaction ends.
+                 System.out.println(Thread.currentThread().getName() + " - Updated quantity to " + newQuantity);
+            } else {
+                 System.out.println(Thread.currentThread().getName() + " - Quantity already " + newQuantity);
+            }
+        } else {
+            System.out.println(Thread.currentThread().getName() + " - Item not found for ID: " + id);
+        }
+        System.out.println(Thread.currentThread().getName() + " - Exiting pessimistic update transaction.");
+    }
+
+    /**
+     * Demonstrates Optimistic Locking.
+     * The update will fail with OptimisticLockException if the item's version has changed
+     * since it was first read in this transaction.
+     */
+    @Transactional
+    public void updateItemWithOptimisticLock(Long id, int newQuantity) {
+        System.out.println(Thread.currentThread().getName() + " - Attempting optimistic update for ID: " + id);
+        // Using findById which doesn't acquire a pessimistic lock
+        Optional<Item> optionalItem = itemRepository.findById(id);
+
+        if (optionalItem.isPresent()) {
+            Item item = optionalItem.get();
+            System.out.println(Thread.currentThread().getName() + " - Found for optimistic update: " + item);
+            if (item.getQuantity() != newQuantity) {
+                item.setQuantity(newQuantity);
+                // When flush/commit happens, Hibernate checks the @Version.
+                // If another transaction modified 'item' after it was read, an OptimisticLockException occurs.
+                System.out.println(Thread.currentThread().getName() + " - Setting quantity to " + newQuantity);
+            } else {
+                 System.out.println(Thread.currentThread().getName() + " - Quantity already " + newQuantity);
+            }
+        } else {
+            System.out.println(Thread.currentThread().getName() + " - Item not found for ID: " + id);
+        }
+        System.out.println(Thread.currentThread().getName() + " - Exiting optimistic update transaction.");
+    }
+
+    // Example of triggering an OptimisticLockException
+    @Transactional
+    public void triggerOptimisticLockConflict(Long id, int quantity1, int quantity2) {
+        Item item1 = itemRepository.findById(id).orElseThrow();
+        System.out.println(Thread.currentThread().getName() + " - Tx1 Read: " + item1);
+        item1.setQuantity(quantity1); // First update in Tx1
+
+        // Simulate another transaction modifying the same item here...
+        // In a real scenario, another thread/transaction would do this:
+        // itemService.updateItemWithOptimisticLock(id, quantity2);
+        // Let's manually simulate the version change:
+        // itemRepository.saveAndFlush(new Item(id, item1.getName(), quantity2, item1.getVersion() + 1));
+        // This part is hard to show in a single transactional method.
+
+        // Assume another transaction *has* modified the item after item1 was read.
+        // When this transaction tries to commit/flush, the version mismatch will cause:
+        // try {
+             // itemRepository.save(item1); // This would trigger the check on commit
+        // } catch (OptimisticLockException e) {
+        //    System.out.println(Thread.currentThread().getName() + " - Caught OptimisticLockException as expected!");
+        //    // Handle the conflict, often by retrying the whole transaction.
+        // }
+    }
+}
+
+======================
+Key Points:
+
+@Transactional is Mandatory: Locking, whether pessimistic or optimistic, only works within an active JPA transaction. 
+Ensure the service methods calling the locking queries are annotated with @Transactional.
+Pessimistic Locking (@Lock(LockModeType.PESSIMISTIC_...)):
+Directly asks the database to lock the rows.
+Reduces concurrency as other transactions wait.
+Prevents conflicts by blocking.
+The exact SQL generated (FOR UPDATE, etc.) depends on the database and Hibernate dialect.
+Optimistic Locking (@Version field):
+Higher concurrency: Reads don't block.
+Conflicts are detected at write time.
+Requires a @Version annotated field in the entity. Hibernate increments this version on every update.
+If a conflict occurs, an OptimisticLockException is thrown, and the current transaction is rolled back. Your application logic needs to catch this and potentially retry the operation.
+When to Choose Which:
+Pessimistic: Use when conflicts are expected to be frequent, or when you absolutely cannot tolerate a read-modify-write cycle being interrupted. Good for critical inventory updates.
+Optimistic: Preferred for most scenarios, especially in applications with more reads than writes, or where write conflicts are rare. It offers better scalability.
+
+
